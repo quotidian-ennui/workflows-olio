@@ -1,6 +1,7 @@
 set positional-arguments
 set unstable
 set script-interpreter := ['/usr/bin/env', 'bash', '-eo', 'pipefail']
+ROOT_README := justfile_directory() / "README.md"
 
 # show recipes
 [private]
@@ -62,7 +63,7 @@ next:
     fi
 
 [doc('run autodoc')]
-[group('helpers')]
+[group('housekeeping')]
 [script]
 autodoc:
     #shellcheck disable=SC2148
@@ -126,3 +127,76 @@ release tag push="localonly":
       *)
         ;;
     esac
+
+[doc('Update top-level README documentation')]
+[group("housekeeping")]
+[script]
+readme:
+    #shellcheck disable=SC2148
+    set -eo pipefail
+
+    readonly ROOT_README="{{ ROOT_README }}"
+    readonly START_MARKER='<!-- README_GENERATOR_START -->'
+    readonly END_MARKER='<!-- README_GENERATOR_END -->'
+    readonly AWK_UPDATE_SCRIPT='
+        $0 == start {
+          print
+          if (length(content) > 0) {
+            printf "%s", content
+          }
+          in_block = 1
+          next
+        }
+        $0 == end {
+          in_block = 0
+          print
+          next
+        }
+        !in_block { print }
+    '
+    mapfile -t nested_readmes < <(find ./docs -type f -name "*.md" -printf '%p\n' | sort)
+
+    if [[ "${#nested_readmes[@]}" -gt 0 ]]; then
+      table="| Action | Description |"$'\n'"| -------- | ------------- |"$'\n'
+      for readme_path in "${nested_readmes[@]}"; do
+        item_name="${readme_path%.md}"
+        item_name="${item_name##*/}"
+        description=$(awk '
+          /^# / && !seen_h1 { seen_h1 = 1; next }
+          seen_h1 && NF && !/^[#<!>|]/ && !/^\[!/ && !/^```/ { print; exit }
+        ' "$readme_path" | sed 's/|/\&#124;/g')
+        table+="| [${item_name}](${readme_path}) | ${description} |"$'\n'
+      done
+
+      temp_file=$(mktemp --tmpdir readme.XXXXXX.md)
+      trap 'rm -f "$temp_file"' EXIT
+
+      awk -v start="$START_MARKER" -v end="$END_MARKER" -v content="$table" \
+        "$AWK_UPDATE_SCRIPT" "$ROOT_README" > "$temp_file"
+
+      if [[ -s "$temp_file" ]]; then
+        mv "$temp_file" "$ROOT_README"
+      fi
+      trap - EXIT
+    fi
+
+[doc("Assert every workflow_call workflow has an associated doc in ./docs")]
+[group("housekeeping")]
+[script]
+check-workflow-docs:
+    set -eo pipefail
+
+    missing=0
+    mapfile -t reusable_workflows < <(grep -lE '^[[:space:]]*workflow_call[[:space:]]*:' ./.github/workflows/*.yml)
+    for workflow in "${reusable_workflows[@]}"; do
+      workflow_doc="./docs/$(basename "${workflow%.yml}").md"
+      if [[ ! -f "$workflow_doc" ]]; then
+        echo "Missing doc for $workflow: expected $workflow_doc"
+        missing=1
+      fi
+    done
+    exit "$missing"
+
+[doc('readme / check-workflow-docs / autodoc')]
+[group("housekeeping")]
+housekeeping: readme check-workflow-docs autodoc
